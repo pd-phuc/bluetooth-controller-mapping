@@ -134,7 +134,7 @@ impl Input for PhysicalPad {
 /// Grabs the controller; the kernel releases it when the file closes. `Device::grab` is avoided
 /// because it prints a warning whenever the controller disconnects.
 fn grab(device: &Device) -> io::Result<()> {
-    const EVIOCGRAB: libc::c_ulong = 0x4004_4590;
+    const EVIOCGRAB: libc::Ioctl = 0x4004_4590;
     match unsafe { libc::ioctl(device.as_raw_fd(), EVIOCGRAB, 1 as libc::c_int) } {
         0 => Ok(()),
         _ => Err(io::Error::last_os_error()),

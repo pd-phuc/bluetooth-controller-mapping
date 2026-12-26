@@ -16,7 +16,19 @@ Early prototype: Linux only, tested only with the **GameSir T1s** in Android mod
 
 ## Install
 
-Requires Rust, BlueZ, systemd and a kernel with `uinput`. Pair the controller in the Bluetooth settings first, then:
+Pair the controller in the Bluetooth settings first.
+
+**Debian and Ubuntu (64-bit PC):** build the package, or download `anypad-deb` from the latest [CI run](https://github.com/pd-phuc/bluetooth-controller-mapping/actions/workflows/ci.yml), then install it:
+
+```bash
+rustup target add x86_64-unknown-linux-musl
+packaging/build-deb.sh
+sudo apt install ./target/anypad_*_amd64.deb
+```
+
+If you use a graphical installer instead of `sudo apt`, run `sudo anypad install` once afterwards. Remove it with `sudo apt remove anypad`.
+
+**Other systems** with BlueZ, systemd and `uinput`:
 
 ```bash
 cargo build --release
@@ -25,7 +37,7 @@ sudo ./target/release/anypad install
 
 `anypad` now runs in the background and starts with the computer. Turn a paired controller on to play; it can take a few seconds until it is found. If you are in a hurry, `anypad connect` looks right away.
 
-To play with several controllers at once, install with `--players <n>`. To see what it is doing, use `journalctl -u anypad`. To remove it, use `sudo anypad uninstall`; your controller settings are kept.
+To play with several controllers at once, run `sudo anypad install --players <n>`. To see what it is doing, use `journalctl -u anypad`. To remove it without the package manager, use `sudo anypad uninstall`. Your controller settings are kept.
 
 ### Without installing
 
@@ -85,6 +97,7 @@ In `auto` mode, `anypad` turns the anti-disconnect mode on for a controller afte
 | `src/hci.rs` | Changes and restores Bluetooth settings |
 | `src/hide.rs` | Hides the original controllers with a temporary udev rule |
 | `src/latency.rs` | Measures added latency |
+| `packaging/` | Builds the Debian package |
 | `tests/integration/` | Plays through the installed service with simulated controllers, for CI |
 | `tools/` | Diagnostic scripts for investigating controllers |
 | `docs/` | Product description, plan and tested controllers |

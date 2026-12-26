@@ -6,7 +6,7 @@ does it, so the kernel, udev, systemd and AnyPad all behave as with real hardwar
 
 CHANGES THE SYSTEM (installs and removes the service), so it is meant for CI. Run as a normal user
 with sudo rights:
-    tests/integration/service.py target/release/anypad
+    tests/integration/service.py target/release/anypad   (or the .deb package)
 """
 import os, pty, select, stat, struct, subprocess, sys, threading, time
 
@@ -21,6 +21,9 @@ USER = os.environ["SUDO_USER"]
 BUS_DIR = "/run/anypad-test"
 BUS = f"unix:path={BUS_DIR}/bus"
 DROP_IN = "/run/systemd/system/anypad.service.d"
+PROGRAM = os.path.abspath(sys.argv[1])
+PACKAGE = PROGRAM.endswith(".deb")
+INSTALLED = "/usr/bin/anypad" if PACKAGE else "/usr/local/bin/anypad"
 DEVICE = "org.bluez.Device1"
 XBOX = "Microsoft X-Box 360 pad"
 PLAYSTATION = "Sony Interactive Entertainment Wireless Controller"
@@ -140,7 +143,7 @@ def run(*command):
 def as_user(*args):
     """AnyPad as the normal user, without root."""
     return ["runuser", "-u", USER, "--", "env", "-u", "XDG_CONFIG_HOME", f"HOME=/home/{USER}",
-            f"DBUS_SYSTEM_BUS_ADDRESS={BUS}", "/usr/local/bin/anypad", *args]
+            f"DBUS_SYSTEM_BUS_ADDRESS={BUS}", INSTALLED, *args]
 
 
 def wait(what, check, seconds=20):
@@ -240,11 +243,31 @@ def mode(path):
         return None
 
 
+def install():
+    if PACKAGE:
+        run("apt-get", "install", "-yq", PROGRAM)
+        expect("the package starts the service", active())
+        run("anypad", "install", "--players", "2")
+        # Installing it again is what an upgrade does; the service must keep its options.
+        run("apt-get", "install", "-yq", "--reinstall", PROGRAM)
+        unit = open("/etc/systemd/system/anypad.service").read()
+        expect("an upgrade keeps the options", "/usr/bin/anypad" in unit and "--players 2" in unit)
+    else:
+        run(PROGRAM, "install", "--players", "2")
+
+
+def uninstall():
+    if PACKAGE:
+        run("apt-get", "remove", "-yq", "anypad")
+    else:
+        run(PROGRAM, "uninstall")
+
+
 def active():
     return subprocess.run(["systemctl", "is-active", "-q", "anypad"]).returncode == 0
 
 
-def main(program):
+def main():
     os.makedirs(BUS_DIR, exist_ok=True)
     config = f"{BUS_DIR}/bus.conf"
     with open(config, "w") as f:
@@ -268,23 +291,24 @@ def main(program):
     with open(f"{DROP_IN}/test.conf", "w") as f:
         f.write(f"[Service]\nEnvironment=DBUS_SYSTEM_BUS_ADDRESS={BUS}\n")
     try:
-        scenario(program, bluez, first, second)
+        scenario(bluez, first, second)
     except BaseException:
         subprocess.run(["journalctl", "-u", "anypad", "--no-pager", "-n", "80"])
         raise
     finally:
         first.off()
         second.off()
-        subprocess.run([program, "uninstall"])
+        if os.path.exists(INSTALLED):
+            uninstall()
         os.remove(f"{DROP_IN}/test.conf")
         daemon.terminate()
 
 
-def scenario(program, bluez, first, second):
+def scenario(bluez, first, second):
     settings = f"/home/{USER}/.config/anypad/controllers/02-00-00-00-00-01.toml"
 
     print("== install", flush=True)
-    run(program, "install", "--players", "2")
+    install()
     time.sleep(2)
     expect("service runs without any controller", active())
 
@@ -375,13 +399,14 @@ def scenario(program, bluez, first, second):
     second.button(0, False)
 
     print("== uninstall", flush=True)
-    run(program, "uninstall")
+    uninstall()
+    expect("service removed", not os.path.exists("/etc/systemd/system/anypad.service"))
     expect("no virtual pads left", not devices(XBOX) and not devices(PLAYSTATION))
     expect("no udev rule left", not os.path.exists("/run/udev/rules.d/65-anypad.rules"))
-    expect("program removed", not os.path.exists("/usr/local/bin/anypad"))
+    expect("program removed", not os.path.exists(INSTALLED))
     expect("settings kept", os.path.exists(settings))
     wait("original visible again", lambda: any(mode(n) for n in original_nodes(first)))
     print("ALL GOOD", flush=True)
 
 
-main(os.path.abspath(sys.argv[1]))
+main()

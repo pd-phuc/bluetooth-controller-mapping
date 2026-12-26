@@ -35,3 +35,23 @@ jobs:
             sudo modprobe uhid
           }
           timeout 240 tests/integration/service.py target/release/anypad
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-musl && rustup default stable
+      - run: packaging/build-deb.sh
+      - name: Play through the installed package with simulated Bluetooth controllers
+        timeout-minutes: 6
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq python3-dbus python3-evdev python3-gi
+          sudo modprobe uhid || {
+            sudo apt-get install -yq "linux-modules-extra-$(uname -r)"
+            sudo modprobe uhid
+          }
+          timeout 240 tests/integration/service.py target/anypad_*_amd64.deb
+      - uses: actions/upload-artifact@v7
+        with:
+          name: anypad-deb
+          path: target/anypad_*_amd64.deb
