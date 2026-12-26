@@ -13,7 +13,7 @@ Tested on one controller (GameSir T1s) and one laptop (Realtek RTL8852BU, Linux)
 | Original still visible to Chrome | Fixed with a temporary udev rule |
 | Added latency | Median about 0.05 ms, highest seen 0.943 ms |
 | Connects but sends no input | Cause unknown; reconnect logic exists, not yet exercised |
-| Windows | Not started |
+| Windows | Researched, not measured |
 
 ## M1. Baseline
 
@@ -47,6 +47,8 @@ Questions to answer:
 2. Does the 30-second drop happen there, and can the default Bluetooth stack avoid it?
 3. Which virtual pad driver is usable: ViGEmBus (retired) or VIIPER with USB/IP?
 4. If the default stack is not enough, does a dedicated USB Bluetooth dongle driven directly by AnyPad work?
+
+**Status:** research done, see [WINDOWS.md](WINDOWS.md). Questions 1 and 2 need one run of the probe on Windows. Until then, work continues with M4.
 
 **Exit:** a written decision: build on the default stack, require a dongle, or drop Windows support.
 
