@@ -24,9 +24,12 @@ Tested on one controller (GameSir T1s) and one laptop (Realtek RTL8852BU, Linux)
 
 ## M2. Any controller on Linux
 
-- Find controllers by device type instead of by name; let the user choose when there are several.
+- Find controllers by what they can do instead of by name; use whichever paired one is turned on. (Implemented, tested with one controller only.)
+- Several controllers at once, each with its own virtual Xbox pad.
 - Profiles for layout and quirks, plus a generic Android default.
-- Guided mapping ("press A", "press B"...) for unknown layouts.
+- Button mapping: remap any control, plus guided mapping ("press A", "press B"...) for unknown layouts.
+- Virtual pad type: Xbox, PlayStation and others.
+- Stick and trigger calibration: center, range and dead zone, saved per controller. Also covers sticks that rest off-center.
 - Enable the anti-disconnect mode only for controllers that need it, and remember that choice.
 - Split messages into normal output and `--verbose`.
 
@@ -67,7 +70,7 @@ Scope depends on the M3 decision. Reuses the profiles and mapping from M2.
 
 1. One branch per milestone or fix; `main` always works.
 2. Write tests first for logic that needs no hardware (mapping, profiles, settings).
-3. Before merging: formatting, lint and tests pass, then a manual test on a real controller.
+3. Before merging: formatting, lint and tests pass. Prefer simulated controllers; test on real hardware only for what cannot be simulated, and record what was not tested.
 4. Record hardware results in `docs/COMPATIBILITY.md`, including failures.
 5. Everything in the repository is in English.
 
