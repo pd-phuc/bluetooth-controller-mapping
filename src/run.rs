@@ -2,9 +2,12 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    os::unix::process::CommandExt,
-    process::Command,
-    sync::atomic::{AtomicBool, Ordering},
+    os::unix::{net::UnixStream, process::CommandExt},
+    process,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Sender, channel},
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -13,14 +16,15 @@ use anyhow::{Context, Result, bail};
 
 use crate::{
     bluez::Controller,
-    connect::Caller,
+    connect::{self, Caller},
+    control::{self, Request, Server},
     hci::CompatMode,
     hide::{self, HiddenPad},
     latency::Latency,
     mapping::Translator,
-    pad::{PhysicalPad, VirtualPad, release_all},
-    profile::{Profile, sudo_user},
-    session::{End, Session, TICK},
+    pad::{Input, Output, PhysicalPad, VirtualPad},
+    profile::{Profile, owner},
+    session::{Command, End, Session, TICK},
 };
 
 /// Keep the compatible settings past the 30-second mark before restoring them.
@@ -28,6 +32,8 @@ const COMPAT_HOLD: Duration = Duration::from_secs(35);
 /// With no input for this long after connecting, treat the controller as mute.
 const SILENCE_LIMIT: Duration = Duration::from_secs(15);
 const MAX_SILENT_RETRIES: u32 = 3;
+/// How often the service looks for newly paired controllers.
+const RESCAN: Duration = Duration::from_secs(5);
 
 pub static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -51,7 +57,7 @@ struct Finished {
 
 enum State {
     Idle(VirtualPad),
-    Playing(JoinHandle<Finished>),
+    Playing(JoinHandle<Finished>, Sender<Command>),
 }
 
 struct Slot {
@@ -59,50 +65,66 @@ struct Slot {
     state: State,
 }
 
+/// Runs in the terminal until the user quits.
 pub fn run(options: &Options) -> Result<()> {
-    if unsafe { libc::geteuid() } != 0 {
-        bail!("run with sudo: changing Bluetooth settings and creating the virtual pad need root");
-    }
-    if hide::active() {
-        println!("Note: another AnyPad may be running, or the last one did not exit cleanly.");
-    }
-    let controllers = Controller::candidates(options.mac.as_deref())?;
+    require_root()?;
+    let server = Server::start(owner())?;
+    let controllers = Controller::paired(options.mac.as_deref())?;
     for controller in &controllers {
         let in_use = controller.connected() && PhysicalPad::open(&controller.address)?.is_some();
         if in_use && !wait_for_power_off(controller) {
             return Ok(());
         }
     }
-    let addresses: Vec<_> = controllers.iter().map(|c| c.address.as_str()).collect();
-    let _hidden = options
-        .hide
-        .then(|| HiddenPad::enable(&addresses))
-        .transpose()?;
-
-    let mut runner = Runner {
-        options,
-        needs_compat: controllers
-            .iter()
-            .map(|c| load_profile(c).anti_disconnect)
-            .collect(),
-        caller: Caller::new(options.verbose),
-        controllers,
-        slots: Vec::new(),
-        compat: BTreeMap::new(),
-        compat_until: BTreeMap::new(),
-        silent_retries: HashMap::new(),
-        ignored: HashSet::new(),
-    };
     println!("Waiting for a controller, turn it on. Press Ctrl+C to quit.");
-    let result = runner.main_loop();
-    // Also ends the remaining sessions when the loop failed.
-    STOP.store(true, Ordering::Relaxed);
-    runner.collect_finished(true)?;
-    result
+    Runner::new(options, &server, controllers, false).run()
+}
+
+/// Runs in the background: keeps going without controllers or Bluetooth and notices new ones.
+pub fn service(options: &Options) -> Result<()> {
+    require_root()?;
+    let server = Server::start(owner())?;
+    let mut last_problem = String::new();
+    while !stopping() {
+        let problem = match Controller::scan(options.mac.as_deref()) {
+            Ok(scan) if !scan.controllers.is_empty() => {
+                last_problem.clear();
+                let names: Vec<_> = scan.controllers.iter().map(|c| c.name.as_str()).collect();
+                println!("Ready for: {}", names.join(", "));
+                Runner::new(options, &server, scan.controllers, true).run()?;
+                continue;
+            }
+            Ok(_) => "No controller is paired yet.".to_owned(),
+            Err(e) => format!("{e:#}"),
+        };
+        if problem != last_problem {
+            println!("{problem}");
+            last_problem = problem;
+        }
+        let until = Instant::now() + RESCAN;
+        while !stopping() && Instant::now() < until {
+            // Nobody to lend or restart; dropping the request tells the client.
+            drop(server.poll());
+            thread::sleep(TICK);
+        }
+    }
+    Ok(())
+}
+
+fn require_root() -> Result<()> {
+    if unsafe { libc::geteuid() } == 0 {
+        return Ok(());
+    }
+    if control::running() {
+        bail!("AnyPad is already running in the background. Turn a controller on to play.");
+    }
+    bail!("run with sudo: changing Bluetooth settings and creating the virtual pad need root")
 }
 
 struct Runner<'a> {
     options: &'a Options,
+    server: &'a Server,
+    background: bool,
     controllers: Vec<Controller>,
     /// Whether each controller needs the compatible settings; `None` if not known yet.
     needs_compat: Vec<Option<bool>>,
@@ -110,16 +132,81 @@ struct Runner<'a> {
     slots: Vec<Slot>,
     compat: BTreeMap<u16, CompatMode>,
     compat_until: BTreeMap<u16, Instant>,
+    /// Adapters whose settings could not be changed, already reported.
+    compat_failed: BTreeSet<u16>,
     silent_retries: HashMap<usize, u32>,
     /// Controllers already reported as connected but not used.
     ignored: HashSet<usize>,
+    /// Controllers whose session continues after a restart.
+    resumed: HashSet<usize>,
+    /// A setup command waiting for a controller, optionally with a certain address.
+    borrower: Option<(Option<String>, UnixStream)>,
+    /// When somebody last played or asked for a controller.
+    active: Instant,
+    others_connected: bool,
+    next_scan: Instant,
 }
 
-impl Runner<'_> {
+impl<'a> Runner<'a> {
+    fn new(
+        options: &'a Options,
+        server: &'a Server,
+        controllers: Vec<Controller>,
+        background: bool,
+    ) -> Self {
+        let mut caller = Caller::new(options.verbose);
+        caller.hints = !background;
+        Self {
+            options,
+            server,
+            background,
+            needs_compat: controllers
+                .iter()
+                .map(|c| load_profile(c).anti_disconnect)
+                .collect(),
+            controllers,
+            caller,
+            slots: Vec::new(),
+            compat: BTreeMap::new(),
+            compat_until: BTreeMap::new(),
+            compat_failed: BTreeSet::new(),
+            silent_retries: HashMap::new(),
+            ignored: HashSet::new(),
+            resumed: HashSet::new(),
+            borrower: None,
+            active: Instant::now(),
+            others_connected: false,
+            next_scan: Instant::now(),
+        }
+    }
+
+    /// Returns when stopped, or in the background also when the paired controllers changed.
+    fn run(mut self) -> Result<()> {
+        let addresses: Vec<_> = self.controllers.iter().map(|c| c.address.clone()).collect();
+        let addresses: Vec<_> = addresses.iter().map(String::as_str).collect();
+        let _hidden = self
+            .options
+            .hide
+            .then(|| HiddenPad::enable(&addresses))
+            .transpose()?;
+        let result = self.main_loop();
+        if result.is_err() {
+            // End the remaining sessions as well.
+            STOP.store(true, Ordering::Relaxed);
+        }
+        self.collect_finished(true)?;
+        result
+    }
+
     fn main_loop(&mut self) -> Result<()> {
         while !stopping() {
             self.collect_finished(false)?;
-            self.update_compat()?;
+            if self.controllers_changed() {
+                return Ok(());
+            }
+            while let Some(request) = self.server.poll() {
+                self.handle(request);
+            }
 
             let mut offline = Vec::new();
             for index in 0..self.controllers.len() {
@@ -128,28 +215,118 @@ impl Runner<'_> {
                 }
                 if !self.controllers[index].connected() {
                     self.ignored.remove(&index);
+                    self.resumed.remove(&index);
                     offline.push(index);
                 } else if !self.ignored.contains(&index) {
                     self.try_start(index)?;
                 }
             }
+
+            if let Some(answered) = self.caller.collect() {
+                self.hold_compat(answered);
+            }
+            self.caller.pause = connect::pause(
+                self.background,
+                self.others_connected,
+                self.active.elapsed(),
+            );
             // Calling others disturbs the radio, so stop once everybody is here.
-            if self.playing() < self.options.players {
-                self.caller.poll(&self.controllers, &offline);
+            let to_call = (self.playing() < self.options.players)
+                .then(|| self.caller.next(&offline))
+                .flatten();
+            self.update_compat(to_call);
+            if let Some(index) = to_call {
+                self.caller.call(index, &self.controllers[index]);
             }
             thread::sleep(TICK);
         }
         Ok(())
     }
 
+    /// Looks for newly paired or removed controllers while nobody plays.
+    fn controllers_changed(&mut self) -> bool {
+        if !self.background
+            || self.playing() > 0
+            || self.caller.calling().is_some()
+            || Instant::now() < self.next_scan
+        {
+            return false;
+        }
+        self.next_scan = Instant::now() + RESCAN;
+        let Ok(scan) = Controller::scan(self.options.mac.as_deref()) else {
+            return true;
+        };
+        self.others_connected = scan.others_connected;
+        let ids = |list: &[Controller]| -> Vec<_> {
+            list.iter()
+                .map(|c| (c.address.clone(), c.adapter))
+                .collect()
+        };
+        ids(&scan.controllers) != ids(&self.controllers)
+    }
+
+    fn handle(&mut self, request: Request) {
+        match request {
+            Request::Call => {
+                self.active = Instant::now();
+                self.caller.hurry();
+            }
+            Request::Restart(address) => {
+                for index in 0..self.controllers.len() {
+                    let controller = &self.controllers[index];
+                    if !controller.address.eq_ignore_ascii_case(&address) {
+                        continue;
+                    }
+                    self.needs_compat[index] = load_profile(controller).anti_disconnect;
+                    self.command(index, Command::Restart);
+                }
+            }
+            Request::Lend(address, client) => {
+                self.active = Instant::now();
+                self.caller.hurry();
+                self.borrower = Some((address, client));
+                for index in 0..self.controllers.len() {
+                    if self.is_playing(index)
+                        && let Some(command) = self.lend(index)
+                    {
+                        self.command(index, command);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The command for lending this controller, if somebody is waiting for it.
+    fn lend(&mut self, index: usize) -> Option<Command> {
+        let controller = &self.controllers[index];
+        let (_, client) = self.borrower.take_if(|(address, _)| {
+            let wanted = address.as_deref();
+            wanted.is_none_or(|a| a.eq_ignore_ascii_case(&controller.address))
+        })?;
+        control::introduce(&client, &controller.address, &controller.name).ok()?;
+        Some(Command::Lend(client))
+    }
+
+    fn command(&self, index: usize, command: Command) {
+        for slot in &self.slots {
+            if slot.controller == index
+                && let State::Playing(_, commands) = &slot.state
+            {
+                // Fails if the session just ended, which restarts it anyway.
+                let _ = commands.send(command);
+                return;
+            }
+        }
+    }
+
     fn is_playing(&self, index: usize) -> bool {
         self.slots
             .iter()
-            .any(|s| s.controller == index && matches!(s.state, State::Playing(_)))
+            .any(|s| s.controller == index && matches!(s.state, State::Playing(..)))
     }
 
     fn playing(&self) -> usize {
-        let playing = |s: &&Slot| matches!(s.state, State::Playing(_));
+        let playing = |s: &&Slot| matches!(s.state, State::Playing(..));
         self.slots.iter().filter(playing).count()
     }
 
@@ -168,7 +345,7 @@ impl Runner<'_> {
         let taken: Vec<_> = self
             .slots
             .iter()
-            .map(|s| (s.controller, matches!(s.state, State::Playing(_))))
+            .map(|s| (s.controller, matches!(s.state, State::Playing(..))))
             .collect();
         let Some(seat) = pick_seat(&taken, self.options.players, index) else {
             println!(
@@ -189,19 +366,25 @@ impl Runner<'_> {
             Some(State::Idle(pad)) if pad.pad_type == profile.pad => pad,
             _ => VirtualPad::create(profile.pad)?,
         };
-        let mut translator = Translator::new(&profile, &physical.capabilities);
-        println!(
-            "Connected to {}. Press any button to check.",
-            controller.name
-        );
-        if self.needs_compat[index] == Some(true) {
-            self.compat_until
-                .insert(controller.adapter, Instant::now() + COMPAT_HOLD);
+        let mut translator = Translator::new(&profile, physical.capabilities());
+        let resumed = self.resumed.remove(&index);
+        if !resumed {
+            println!(
+                "Connected to {}. Press any button to check.",
+                controller.name
+            );
         }
-
         let name = controller.name.clone();
         let retries = self.silent_retries.get(&index).copied().unwrap_or(0);
-        let silence_limit = (retries < MAX_SILENT_RETRIES).then_some(SILENCE_LIMIT);
+        // A resumed controller has already shown that it works.
+        let silence_limit = (!resumed && retries < MAX_SILENT_RETRIES).then_some(SILENCE_LIMIT);
+        if !resumed {
+            self.hold_compat(index);
+        }
+        let (sender, commands) = channel();
+        if let Some(command) = self.lend(index) {
+            let _ = sender.send(command);
+        }
         let session = thread::spawn(move || {
             let started = Instant::now();
             let mut latency = Latency::default();
@@ -209,11 +392,11 @@ impl Runner<'_> {
                 name: &name,
                 stop: &STOP,
                 silence_limit,
+                commands,
             };
             let end = session.forward(&mut physical, &mut pad, &mut translator, &mut latency);
             let lasted = started.elapsed();
-            let pad_type = pad.pad_type;
-            let released = release_all(&mut pad, pad_type);
+            let released = pad.release();
             Finished {
                 pad,
                 end: end.and_then(|end| Ok(released.map(|()| end)?)),
@@ -223,7 +406,7 @@ impl Runner<'_> {
         });
         let slot = Slot {
             controller: index,
-            state: State::Playing(session),
+            state: State::Playing(session, sender),
         };
         self.slots.insert(seat.min(self.slots.len()), slot);
         Ok(())
@@ -233,14 +416,14 @@ impl Runner<'_> {
     fn collect_finished(&mut self, wait: bool) -> Result<()> {
         for seat in 0..self.slots.len() {
             let done = match &self.slots[seat].state {
-                State::Playing(session) => wait || session.is_finished(),
+                State::Playing(session, _) => wait || session.is_finished(),
                 State::Idle(_) => false,
             };
             if !done {
                 continue;
             }
             let Slot { controller, state } = self.slots.remove(seat);
-            let State::Playing(session) = state else {
+            let State::Playing(session, _) = state else {
                 unreachable!("checked above");
             };
             let Ok(mut finished) = session.join() else {
@@ -264,9 +447,14 @@ impl Runner<'_> {
     }
 
     fn after_session(&mut self, index: usize, end: End, lasted: Duration) {
+        self.active = Instant::now();
         let controller = &self.controllers[index];
         match end {
             End::Stopped => {}
+            End::Restart => {
+                self.resumed.insert(index);
+                println!("{}: settings applied.", controller.name);
+            }
             End::Lost => {
                 self.silent_retries.remove(&index);
                 println!("{} disconnected. Waiting for it...", controller.name);
@@ -296,28 +484,45 @@ impl Runner<'_> {
         }
     }
 
-    /// The settings affect every new connection of the adapter, so only change them while a
-    /// controller that needs them is expected or has just connected.
-    fn update_compat(&mut self) -> Result<()> {
+    fn hold_compat(&mut self, index: usize) {
+        if self.needs_compat[index] == Some(true) {
+            let adapter = self.controllers[index].adapter;
+            self.compat_until
+                .insert(adapter, Instant::now() + COMPAT_HOLD);
+        }
+    }
+
+    /// The settings affect every new connection of the adapter, so they are only changed while
+    /// calling a controller that needs them and for a while after it connected.
+    fn update_compat(&mut self, about_to_call: Option<usize>) {
         let mut wanted: BTreeSet<u16> = self
             .compat_until
             .iter()
             .filter(|(_, until)| Instant::now() < **until)
             .map(|(adapter, _)| *adapter)
             .collect();
-        if self.playing() < self.options.players {
-            for (index, controller) in self.controllers.iter().enumerate() {
-                if self.needs_compat[index] == Some(true) && !self.is_playing(index) {
-                    wanted.insert(controller.adapter);
-                }
+        for index in [about_to_call, self.caller.calling()].into_iter().flatten() {
+            if self.needs_compat[index] == Some(true) {
+                wanted.insert(self.controllers[index].adapter);
             }
         }
         for adapter in &wanted {
-            if !self.compat.contains_key(adapter) {
-                self.compat.insert(*adapter, CompatMode::enable(*adapter)?);
-                if self.options.verbose {
-                    println!("hci{adapter}: anti-disconnect settings on");
+            if self.compat.contains_key(adapter) {
+                continue;
+            }
+            match CompatMode::enable(*adapter) {
+                Ok(mode) => {
+                    self.compat.insert(*adapter, mode);
+                    self.compat_failed.remove(adapter);
+                    if self.options.verbose {
+                        println!("hci{adapter}: anti-disconnect settings on");
+                    }
                 }
+                // Playing without them is better than not playing.
+                Err(e) if self.compat_failed.insert(*adapter) => {
+                    eprintln!("Could not turn on the anti-disconnect mode: {e:#}");
+                }
+                Err(_) => {}
             }
         }
         let verbose = self.options.verbose;
@@ -328,7 +533,6 @@ impl Runner<'_> {
             }
             keep
         });
-        Ok(())
     }
 }
 
@@ -359,9 +563,9 @@ fn load_profile(controller: &Controller) -> Profile {
 
 /// Runs as the user that called sudo, so the file belongs to them.
 fn remember_anti_disconnect(controller: &Controller) -> Result<()> {
-    let mut command = Command::new(std::env::current_exe()?);
+    let mut command = process::Command::new(std::env::current_exe()?);
     command.args(["anti-disconnect", "on", "--mac", &controller.address]);
-    if let Some((uid, gid)) = sudo_user() {
+    if let Some((uid, gid)) = owner() {
         let home = crate::profile::config_dir()?;
         command.uid(uid).gid(gid).env("XDG_CONFIG_HOME", home);
     }

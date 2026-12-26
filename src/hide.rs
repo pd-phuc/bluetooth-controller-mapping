@@ -17,8 +17,8 @@ pub struct HiddenPad {
 }
 
 impl HiddenPad {
-    /// Call while the controllers are disconnected. If one is hidden while connected, programs that
-    /// already saw it ignore the removal event and keep a ghost controller.
+    /// Best called while the controllers are disconnected. If one is hidden while connected,
+    /// programs that already saw it ignore the removal event and keep a ghost controller.
     pub fn enable(addresses: &[&str]) -> Result<Self> {
         fs::create_dir_all(RULES_DIR)?;
         // Create the guard first so a failure halfway still gets cleaned up.
@@ -26,12 +26,17 @@ impl HiddenPad {
             addresses: addresses.iter().map(|a| a.to_string()).collect(),
         };
         fs::write(RULE_FILE, rule(addresses)).context("could not write the udev rule")?;
-        reload()?;
+        guard.apply()?;
         Ok(guard)
     }
 
     fn disable(&self) -> Result<()> {
         fs::remove_file(RULE_FILE)?;
+        self.apply()
+    }
+
+    /// Makes udev use the changed rule, also for controllers that are connected now.
+    fn apply(&self) -> Result<()> {
         reload()?;
         let nodes: Vec<_> = self
             .addresses
@@ -41,7 +46,8 @@ impl HiddenPad {
         if nodes.is_empty() {
             return Ok(());
         }
-        let mut args: Vec<OsString> = ["trigger", "--settle", "--action=change"]
+        // udev only goes back to the default permissions for "add", not for "change".
+        let mut args: Vec<OsString> = ["trigger", "--settle", "--action=add"]
             .map(Into::into)
             .into();
         args.extend(nodes);

@@ -13,42 +13,31 @@ use evdev::{EventType, InputEvent};
 use crate::{
     bluez::Controller,
     connect::Caller,
+    control::RemotePad,
     hide,
     mapping::{Capabilities, default_map, is_hat},
     pad::{Input, PhysicalPad},
     profile::{Calibration, Control, Profile, Source},
-    run::stopping,
+    run::{STOP, stopping},
     session::TICK,
 };
 
-/// A connected controller that is waited for again when the connection drops.
+/// A connected controller that is waited for again when the connection drops. Comes from the
+/// running AnyPad if there is one, otherwise directly from Linux.
 struct Live {
-    controllers: Vec<Controller>,
-    index: usize,
-    pad: PhysicalPad,
+    pad: Box<dyn Input>,
+    address: String,
 }
 
 impl Live {
     fn connect(mac: Option<&str>) -> Result<Self> {
-        if hide::active() {
-            bail!("AnyPad is running and hides the controllers; stop it first");
-        }
         if !io::stdin().is_terminal() {
             bail!("this needs a terminal");
         }
-        let controllers = Controller::candidates(mac)?;
         println!("Waiting for a controller, turn it on...");
-        let (index, pad) = wait_for_pad(&controllers)?;
-        println!("Using {}.", controllers[index].name);
-        Ok(Self {
-            controllers,
-            index,
-            pad,
-        })
-    }
-
-    fn controller(&self) -> &Controller {
-        &self.controllers[self.index]
+        let (pad, address, name) = open(mac)?;
+        println!("Using {name}.");
+        Ok(Self { pad, address })
     }
 
     fn read(&mut self) -> Result<Vec<InputEvent>> {
@@ -59,8 +48,7 @@ impl Live {
             return Ok(events);
         }
         println!("  Connection lost, waiting for the controller...");
-        let only = std::slice::from_ref(&self.controllers[self.index]);
-        self.pad = wait_for_pad(only)?.1;
+        self.pad = open(Some(&self.address))?.0;
         println!("  Connected again, go on.");
         Ok(Vec::new())
     }
@@ -95,7 +83,16 @@ impl Live {
     }
 }
 
-fn wait_for_pad(controllers: &[Controller]) -> Result<(usize, PhysicalPad)> {
+/// Input, address and name of the first controller that connects.
+fn open(mac: Option<&str>) -> Result<(Box<dyn Input>, String, String)> {
+    if let Some(pad) = RemotePad::borrow(mac, &STOP)? {
+        let (address, name) = (pad.address.clone(), pad.name.clone());
+        return Ok((Box::new(pad), address, name));
+    }
+    if hide::active() {
+        bail!("the last AnyPad did not exit cleanly; start it once more, then try again");
+    }
+    let controllers = Controller::paired(mac)?;
     let mut caller = Caller::new(false);
     while !stopping() {
         let mut offline = Vec::new();
@@ -103,10 +100,14 @@ fn wait_for_pad(controllers: &[Controller]) -> Result<(usize, PhysicalPad)> {
             if !controller.connected() {
                 offline.push(index);
             } else if let Some(pad) = PhysicalPad::open(&controller.address)? {
-                return Ok((index, pad));
+                let (address, name) = (controller.address.clone(), controller.name.clone());
+                return Ok((Box::new(pad), address, name));
             }
         }
-        caller.poll(controllers, &offline);
+        caller.collect();
+        if let Some(index) = caller.next(&offline) {
+            caller.call(index, &controllers[index]);
+        }
         thread::sleep(TICK);
     }
     bail!("stopped, nothing was saved")
@@ -259,12 +260,12 @@ pub fn map(mac: Option<&str>, controls: &[Control]) -> Result<()> {
     let controls = if controls.is_empty() { &all } else { controls };
 
     let mut live = Live::connect(mac)?;
-    let address = live.controller().address.clone();
+    let address = live.address.clone();
     let mut profile = Profile::load(&address)?;
     live.wait_for_press()?;
     println!("Let go of everything...");
     live.wait(Duration::from_secs(1))?;
-    let device = live.pad.capabilities.clone();
+    let device = live.pad.capabilities().clone();
     let mut detector = Detector::new(&device, live.axes()?);
 
     println!("To skip a control, press Enter on the keyboard.");
@@ -357,7 +358,7 @@ fn measure(
 
 pub fn calibrate(mac: Option<&str>) -> Result<()> {
     let mut live = Live::connect(mac)?;
-    let address = live.controller().address.clone();
+    let address = live.address.clone();
     let mut profile = Profile::load(&address)?;
     live.wait_for_press()?;
 
@@ -379,7 +380,7 @@ pub fn calibrate(mac: Option<&str>) -> Result<()> {
         record(&live.read()?, &mut moved);
     }
 
-    let mut map = default_map(&live.pad.capabilities);
+    let mut map = default_map(live.pad.capabilities());
     map.extend(&profile.map);
     for (source, control) in map {
         let Source::Axis(axis) = source else { continue };
@@ -387,7 +388,7 @@ pub fn calibrate(mac: Option<&str>) -> Result<()> {
             continue;
         }
         let (Some(range), Some(rest), Some(moved)) = (
-            live.pad.capabilities.axes.get(&axis),
+            live.pad.capabilities().axes.get(&axis),
             rest.get(&axis),
             moved.get(&axis),
         ) else {

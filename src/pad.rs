@@ -26,16 +26,19 @@ pub trait Input {
     /// Pressed keys and the current position of every axis. Only meaningful once the controller
     /// has sent something.
     fn state(&self) -> io::Result<Vec<InputEvent>>;
+    fn capabilities(&self) -> &Capabilities;
 }
 
 /// Where translated input goes.
 pub trait Output {
     fn send(&mut self, events: &[InputEvent]) -> io::Result<()>;
+    /// Releases everything, so a character does not keep running when the controller drops.
+    fn release(&mut self) -> io::Result<()>;
 }
 
 pub struct PhysicalPad {
     device: Device,
-    pub capabilities: Capabilities,
+    capabilities: Capabilities,
 }
 
 impl PhysicalPad {
@@ -122,6 +125,10 @@ impl Input for PhysicalPad {
         });
         Ok(keys.chain(axes).collect())
     }
+
+    fn capabilities(&self) -> &Capabilities {
+        &self.capabilities
+    }
 }
 
 /// Grabs the controller; the kernel releases it when the file closes. `Device::grab` is avoided
@@ -185,11 +192,10 @@ impl Output for VirtualPad {
     fn send(&mut self, events: &[InputEvent]) -> io::Result<()> {
         self.device.emit(events)
     }
-}
 
-/// Releases everything, so a character does not keep running when the controller drops.
-pub fn release_all(output: &mut impl Output, pad_type: PadType) -> io::Result<()> {
-    output.send(&mapping::neutral(pad_type.layout()))
+    fn release(&mut self) -> io::Result<()> {
+        self.send(&mapping::neutral(self.pad_type.layout()))
+    }
 }
 
 #[cfg(test)]
@@ -255,16 +261,17 @@ mod tests {
                 pad: pad_type,
                 ..Default::default()
             };
-            let mut translator = Translator::new(&profile, &physical.capabilities);
+            let mut translator = Translator::new(&profile, physical.capabilities());
             let session = thread::spawn(move || {
                 let session = Session {
                     name: "simulated",
                     stop: &AtomicBool::new(false),
                     silence_limit: None,
+                    commands: std::sync::mpsc::channel().1,
                 };
                 let mut latency = Latency::default();
                 let end = session.forward(&mut physical, &mut pad, &mut translator, &mut latency);
-                release_all(&mut pad, pad_type).unwrap();
+                pad.release().unwrap();
                 (end.unwrap(), pad)
             });
             let press = InputEvent::new(EventType::KEY.0, KeyCode::BTN_SOUTH.code(), 1);

@@ -22,12 +22,28 @@ pub struct Controller {
     pub adapter: u16,
 }
 
+/// What BlueZ knows at one moment.
+pub struct Scan {
+    pub controllers: Vec<Controller>,
+    /// Something else, such as a headset, is using Bluetooth.
+    pub others_connected: bool,
+}
+
 impl Controller {
+    /// Like `scan`, but fails if nothing suitable is paired.
+    pub fn paired(mac: Option<&str>) -> Result<Vec<Self>> {
+        let found = Self::scan(mac)?.controllers;
+        if found.is_empty() {
+            bail!("no paired controller found; pair it in the Bluetooth settings first");
+        }
+        Ok(found)
+    }
+
     /// All paired input devices, or only the one with the given MAC address.
     ///
     /// Phone controllers may claim to be a keyboard, so Bluetooth alone cannot tell which of these
     /// are controllers. `PhysicalPad::open` decides that once a device is connected.
-    pub fn candidates(mac: Option<&str>) -> Result<Vec<Self>> {
+    pub fn scan(mac: Option<&str>) -> Result<Scan> {
         let bus = block_on(Connection::system()).context("could not connect to D-Bus")?;
         let objects: Objects = call(
             &bus,
@@ -40,7 +56,8 @@ impl Controller {
         .body()
         .deserialize()?;
 
-        let mut found = Vec::new();
+        let mut controllers = Vec::new();
+        let mut others_connected = false;
         for (path, interfaces) in objects {
             let Some(props) = interfaces.get(DEVICE) else {
                 continue;
@@ -52,10 +69,10 @@ impl Controller {
                     .unwrap_or_default()
                     .to_owned()
             };
-            let paired = props
-                .get("Paired")
-                .and_then(|v| v.downcast_ref::<bool>().ok())
-                == Some(true);
+            let flag = |key: &str| {
+                let value = props.get(key).and_then(|v| v.downcast_ref::<bool>().ok());
+                value == Some(true)
+            };
             let (name, address) = (text("Alias"), text("Address"));
             let wanted = match mac {
                 Some(mac) => address.eq_ignore_ascii_case(mac),
@@ -64,22 +81,25 @@ impl Controller {
                     .and_then(|v| Vec::<String>::try_from(v.clone()).ok())
                     .is_some_and(|uuids| uuids.iter().any(|u| HID_SERVICES.contains(&u.as_str()))),
             };
-            if paired && wanted {
-                let adapter = adapter_index(path.as_str())
-                    .ok_or_else(|| anyhow!("unexpected BlueZ path: {}", path.as_str()))?;
-                found.push(Self {
-                    bus: bus.clone(),
-                    path,
-                    name,
-                    address,
-                    adapter,
-                });
+            if !flag("Paired") || !wanted {
+                others_connected |= flag("Connected");
+                continue;
             }
+            let adapter = adapter_index(path.as_str())
+                .ok_or_else(|| anyhow!("unexpected BlueZ path: {}", path.as_str()))?;
+            controllers.push(Self {
+                bus: bus.clone(),
+                path,
+                name,
+                address,
+                adapter,
+            });
         }
-        if found.is_empty() {
-            bail!("no paired controller found; pair it in the Bluetooth settings first");
-        }
-        Ok(found)
+        controllers.sort_by(|a, b| a.address.cmp(&b.address));
+        Ok(Scan {
+            controllers,
+            others_connected,
+        })
     }
 
     pub fn connected(&self) -> bool {
@@ -145,7 +165,7 @@ mod tests {
     #[test]
     #[ignore = "needs a real controller"]
     fn finds_real_controller() {
-        for c in Controller::candidates(None).unwrap() {
+        for c in Controller::paired(None).unwrap() {
             println!("{} hci{} connected={}", c.name, c.adapter, c.connected());
         }
     }

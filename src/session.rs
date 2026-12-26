@@ -1,7 +1,11 @@
 //! One stretch of play: from a controller connecting until it is gone.
 
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
+    os::unix::net::UnixStream,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::Receiver,
+    },
     time::{Duration, Instant},
 };
 
@@ -9,6 +13,7 @@ use anyhow::Result;
 use evdev::EventType;
 
 use crate::{
+    control,
     latency::Latency,
     mapping::Translator,
     pad::{Input, Output},
@@ -23,12 +28,21 @@ pub enum End {
     Lost,
     /// Connected, but no input within the limit.
     Silent,
+    /// Start again with the same controller, because its settings may have changed.
+    Restart,
+}
+
+pub enum Command {
+    Restart,
+    /// Send raw input to a setup command instead of the virtual pad until it hangs up.
+    Lend(UnixStream),
 }
 
 pub struct Session<'a> {
     pub name: &'a str,
     pub stop: &'a AtomicBool,
     pub silence_limit: Option<Duration>,
+    pub commands: Receiver<Command>,
 }
 
 impl Session<'_> {
@@ -45,6 +59,14 @@ impl Session<'_> {
         loop {
             if self.stop.load(Ordering::Relaxed) {
                 return Ok(End::Stopped);
+            }
+            match self.commands.try_recv() {
+                Ok(Command::Restart) => return Ok(End::Restart),
+                Ok(Command::Lend(client)) => {
+                    output.release()?;
+                    return Ok(control::lend(input, client, self.stop));
+                }
+                Err(_) => {}
             }
             if !received && self.silence_limit.is_some_and(|l| started.elapsed() >= l) {
                 return Ok(End::Silent);
@@ -81,8 +103,7 @@ pub mod tests {
 
     use super::*;
     use crate::{
-        mapping::tests::android_pad,
-        pad::release_all,
+        mapping::{Capabilities, neutral, tests::android_pad},
         profile::{PadType, Profile},
     };
 
@@ -92,6 +113,7 @@ pub mod tests {
         pub reports: VecDeque<Vec<InputEvent>>,
         pub held: Vec<InputEvent>,
         pub stay_connected: bool,
+        pub capabilities: Capabilities,
     }
 
     impl Input for SimulatedPad {
@@ -112,6 +134,10 @@ pub mod tests {
         fn state(&self) -> io::Result<Vec<InputEvent>> {
             Ok(self.held.clone())
         }
+
+        fn capabilities(&self) -> &Capabilities {
+            &self.capabilities
+        }
     }
 
     #[derive(Default)]
@@ -122,6 +148,10 @@ pub mod tests {
             let event = |e: &InputEvent| (e.event_type().0, e.code(), e.value());
             self.0.push(events.iter().map(event).collect());
             Ok(())
+        }
+
+        fn release(&mut self) -> io::Result<()> {
+            self.send(&neutral(PadType::PlayStation.layout()))
         }
     }
 
@@ -139,6 +169,7 @@ pub mod tests {
             name: "test",
             stop: &stop,
             silence_limit: Some(Duration::from_millis(20)),
+            commands: std::sync::mpsc::channel().1,
         };
         let mut output = RecordingPad::default();
         let mut translator = Translator::new(&Profile::default(), &android_pad());
@@ -198,9 +229,34 @@ pub mod tests {
     }
 
     #[test]
+    fn commands_reach_a_running_session() {
+        let (sender, commands) = std::sync::mpsc::channel();
+        sender.send(Command::Restart).unwrap();
+        let session = Session {
+            name: "test",
+            stop: &AtomicBool::new(false),
+            silence_limit: None,
+            commands,
+        };
+        let mut pad = SimulatedPad {
+            stay_connected: true,
+            ..Default::default()
+        };
+        let mut translator = Translator::new(&Profile::default(), &android_pad());
+        let mut output = RecordingPad::default();
+        let end = session.forward(
+            &mut pad,
+            &mut output,
+            &mut translator,
+            &mut Latency::default(),
+        );
+        assert_eq!(end.unwrap(), End::Restart);
+    }
+
+    #[test]
     fn everything_is_released_after_a_drop() {
         let mut output = RecordingPad::default();
-        release_all(&mut output, PadType::PlayStation).unwrap();
+        output.release().unwrap();
         let sent = &output.0[0];
         assert!(sent.contains(&(1, 0x130, 0)));
         assert!(sent.contains(&(3, 0, 128)), "sticks rest at 128");

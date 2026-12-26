@@ -1,5 +1,6 @@
 mod bluez;
 mod connect;
+mod control;
 mod hci;
 mod hide;
 mod latency;
@@ -8,6 +9,7 @@ mod mapping;
 mod pad;
 mod profile;
 mod run;
+mod service;
 mod session;
 mod setup;
 
@@ -23,7 +25,9 @@ const HELP: &str = "\
 anypad: use phone-oriented Bluetooth controllers as a standard pad
 
 Usage:
-  sudo anypad [options]        Connect controllers and play
+  sudo anypad install          Run in the background from now on, also after a restart
+  sudo anypad uninstall        Remove the background service
+  sudo anypad [options]        Run in this terminal instead
   anypad list                  Show paired controllers and their settings
   anypad map [control...]      Assign buttons by pressing them (all, or only the given ones)
   anypad calibrate             Measure stick center, stick range and triggers
@@ -31,6 +35,7 @@ Usage:
   anypad anti-disconnect <on|off|auto>
                                Avoid a drop after 30 seconds (auto: turn on when it happens)
   anypad reset                 Forget the settings of a controller
+  anypad connect               Look for controllers right now (the service waits up to 30 seconds)
 
 Options:
   --mac <address>   Only use this controller
@@ -63,6 +68,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<(Vec<String>, 
                     .filter(|n| (1..=8).contains(n))
                     .context("--players needs a number from 1 to 8")?;
             }
+            "--user" => profile::set_owner(&args.next().context("--user needs a name")?)?,
             "--no-hide" => options.hide = false,
             "--verbose" => options.verbose = true,
             _ if arg.starts_with('-') => bail!("unknown option {arg:?}, see --help"),
@@ -84,11 +90,25 @@ fn main() -> Result<()> {
 
     let mac = options.mac.as_deref();
     let words: Vec<_> = words.iter().map(String::as_str).collect();
-    if !words.is_empty() && profile::sudo_user().is_some() {
+    let system = matches!(
+        words.first(),
+        None | Some(&"install" | &"uninstall" | &"service")
+    );
+    if !system && profile::sudo_user().is_some() {
         bail!("run this command without sudo, so the settings belong to you");
     }
     match words.as_slice() {
         [] => run::run(&options),
+        ["service"] => run::service(&options),
+        ["install"] => service::install(options.players),
+        ["uninstall"] => service::uninstall(),
+        ["connect"] => {
+            if !control::notify("call") {
+                bail!("AnyPad is not running in the background; see anypad --help");
+            }
+            println!("Looking for controllers now.");
+            Ok(())
+        }
         ["list"] => list(mac),
         ["map", controls @ ..] => {
             let controls: Vec<Control> =
@@ -111,7 +131,7 @@ fn main() -> Result<()> {
         }
         ["reset"] => {
             let controller = select(mac)?;
-            Profile::default().save(&controller.address)?;
+            save(&controller, &Profile::default())?;
             println!("{} is back to the default settings.", controller.name);
             Ok(())
         }
@@ -120,7 +140,7 @@ fn main() -> Result<()> {
 }
 
 fn list(mac: Option<&str>) -> Result<()> {
-    for controller in Controller::candidates(mac)? {
+    for controller in Controller::paired(mac)? {
         let state = if controller.connected() {
             "connected"
         } else {
@@ -145,7 +165,7 @@ fn list(mac: Option<&str>) -> Result<()> {
 
 /// The only paired controller, or the one given with --mac.
 fn select(mac: Option<&str>) -> Result<Controller> {
-    let mut found = Controller::candidates(mac)?;
+    let mut found = Controller::paired(mac)?;
     if found.len() > 1 {
         let list: Vec<_> = found
             .iter()
@@ -163,11 +183,15 @@ fn change(mac: Option<&str>, edit: impl FnOnce(&mut Profile)) -> Result<()> {
     let controller = select(mac)?;
     let mut profile = Profile::load(&controller.address)?;
     edit(&mut profile);
+    save(&controller, &profile)?;
+    println!("Saved for {}.", controller.name);
+    Ok(())
+}
+
+/// Saves and lets a running AnyPad use the new settings right away.
+fn save(controller: &Controller, profile: &Profile) -> Result<()> {
     profile.save(&controller.address)?;
-    println!(
-        "Saved for {}. Takes effect the next time it connects.",
-        controller.name
-    );
+    control::notify(&format!("restart {}", controller.address));
     Ok(())
 }
 
