@@ -24,7 +24,7 @@ Tested on one controller (GameSir T1s) and one laptop (Realtek RTL8852BU, Linux)
 
 ## M2. Any controller on Linux
 
-- Find controllers by what they can do instead of by name; use whichever paired one is turned on. (Implemented, tested with one controller only.)
+- Find controllers by what they can do instead of by name; use whichever paired one is turned on.
 - Several controllers at once, each with its own virtual Xbox pad.
 - Profiles for layout and quirks, plus a generic Android default.
 - Button mapping: remap any control, plus guided mapping ("press A", "press B"...) for unknown layouts.
@@ -32,6 +32,8 @@ Tested on one controller (GameSir T1s) and one laptop (Realtek RTL8852BU, Linux)
 - Stick and trigger calibration: center, range and dead zone, saved per controller. Also covers sticks that rest off-center.
 - Enable the anti-disconnect mode only for controllers that need it, and remember that choice.
 - Split messages into normal output and `--verbose`.
+
+**Status:** everything above is implemented and tested with simulated controllers. Not yet used with a real controller.
 
 **Exit:** at least two different controller models work with no code change between them.
 

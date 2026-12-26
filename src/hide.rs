@@ -72,6 +72,11 @@ fn reload() -> Result<()> {
     udevadm(&["control".into(), "--reload".into()])
 }
 
+/// Whether another AnyPad is running and hiding controllers.
+pub fn active() -> bool {
+    Path::new(RULE_FILE).exists()
+}
+
 /// Input nodes of the controller; empty once it is fully disconnected.
 pub fn connected_nodes(address: &str) -> Vec<OsString> {
     let Ok(entries) = fs::read_dir("/sys/class/input") else {

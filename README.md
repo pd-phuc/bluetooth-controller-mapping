@@ -1,15 +1,18 @@
 # AnyPad
 
-AnyPad makes phone-oriented Bluetooth controllers work on a computer as a standard Xbox controller.
+AnyPad makes phone-oriented Bluetooth controllers work on a computer as a standard Xbox, PlayStation or Switch controller.
 
 Early prototype: Linux only, tested only with the **GameSir T1s** in Android mode (`A + Home`). See the [product description](docs/PRODUCT.md), the [plan](docs/PLAN.md) and the [tested controllers](docs/COMPATIBILITY.md).
 
 ## What it does
 
-- **Keeps the connection up.** The T1s drops after 30 seconds with default settings, so `anypad` temporarily limits Bluetooth to basic packets while connecting. The previous settings are restored after 35 seconds.
-- **Fixes the button order.** It creates a virtual Xbox 360 pad and drops the Android-only C and Z buttons that shift the order.
-- **Reconnects automatically** when the controller drops, or when it connects but sends no input for 15 seconds (up to 3 times).
-- **Hides the original controller** while running, so games do not see two pads.
+- **Works with any paired controller** that Linux recognizes as a gamepad.
+- **Shows a standard pad to games:** Xbox 360, PlayStation 4 or Switch Pro, with the correct button order.
+- **Remaps and calibrates** each controller, with settings saved per controller.
+- **Avoids the 30-second drop** some phone controllers have, by temporarily limiting Bluetooth to basic packets while they connect.
+- **Supports several controllers at once**, each with its own virtual pad.
+- **Reconnects automatically** when a controller drops, or when it connects but sends no input for 15 seconds (up to 3 times).
+- **Hides the original controllers** while running, so games do not see two pads.
 
 ## Usage
 
@@ -20,18 +23,39 @@ cargo build --release
 sudo ./target/release/anypad
 ```
 
-Turn the controller on with `A + Home`. If it was already connected, `anypad` asks you to turn it off first, because its settings only apply to a new connection. Press `Ctrl+C` to quit; the measured latency is printed on exit.
+Turn the controller on. If it was already connected, `anypad` asks you to turn it off first, because its settings only apply to a new connection. Press `Ctrl+C` to quit.
 
 | Option | Meaning |
 |---|---|
-| `--mac <address>` | Only use this controller. By default any paired controller works |
-| `--no-hide` | Do not hide the original controller |
+| `--mac <address>` | Only use this controller |
+| `--players <n>` | Number of controllers to use at once (default 1) |
+| `--no-hide` | Do not hide the original controllers |
+| `--verbose` | Also show Bluetooth details and added latency |
+
+## Settings
+
+These commands do not need `sudo`. Stop `anypad` before `map` and `calibrate`; the others take effect the next time the controller connects.
+
+| Command | Effect |
+|---|---|
+| `anypad list` | Show paired controllers and their settings |
+| `anypad map` | Assign every control by pressing it when asked |
+| `anypad map a b` | Assign only these controls, e.g. to swap A and B |
+| `anypad calibrate` | Measure stick center, stick range and triggers |
+| `anypad type playstation` | Show a PlayStation pad to games (`xbox`, `playstation`, `switch`) |
+| `anypad anti-disconnect on` | Always avoid the 30-second drop (`on`, `off`, `auto`) |
+| `anypad reset` | Go back to the defaults |
+
+With several paired devices, add `--mac <address>`. Settings are plain text files in `~/.config/anypad/controllers/`.
+
+In `auto` mode, `anypad` turns the anti-disconnect mode on for a controller after its first drop at about 30 seconds.
 
 ## Notes
 
-- With several paired controllers, the first one that connects is used. One controller at a time for now.
-- While `anypad` waits for the controller, and for 35 seconds after it connects, other Bluetooth devices that connect (such as headphones) may get reduced bandwidth. Connect them first.
+- While the anti-disconnect mode is active (waiting for a controller that needs it, and 35 seconds after it connects), other Bluetooth devices that connect, such as headphones, may get reduced bandwidth. Connect them first.
+- With `--players`, `anypad` keeps calling missing controllers, which can disturb the ones in use. Set it to the number you really have.
 - If `anypad` is killed with `kill -9`, turn Bluetooth off and on again to reset its settings, and delete `/run/udev/rules.d/65-anypad.rules` if it is still there.
+- Rumble is not supported yet.
 
 ## Why the T1s drops after 30 seconds
 
@@ -41,11 +65,16 @@ Turn the controller on with `A + Home`. If it was already connected, `anypad` as
 
 | Path | Contents |
 |---|---|
-| `src/hci.rs` | Changes and restores Bluetooth settings |
-| `src/bluez.rs` | Finds, connects and disconnects the controller |
+| `src/run.rs` | Connects controllers and gives each its own virtual pad |
+| `src/session.rs` | Forwards input from one controller while it is connected |
+| `src/setup.rs` | Guided mapping and calibration |
+| `src/profile.rs` | Per-controller settings |
 | `src/mapping.rs` | Translates buttons and axes |
+| `src/layout.rs` | Virtual pad types |
 | `src/pad.rs` | Reads the physical controller, creates the virtual pad |
-| `src/hide.rs` | Hides the original controller with a temporary udev rule |
+| `src/bluez.rs`, `src/connect.rs` | Find and call paired controllers |
+| `src/hci.rs` | Changes and restores Bluetooth settings |
+| `src/hide.rs` | Hides the original controllers with a temporary udev rule |
 | `src/latency.rs` | Measures added latency |
 | `tools/` | Diagnostic scripts for investigating controllers |
 | `docs/` | Product description, plan and tested controllers |
