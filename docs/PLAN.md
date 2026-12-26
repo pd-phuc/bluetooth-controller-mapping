@@ -55,6 +55,8 @@ Questions to answer:
 - Start automatically in the background; no `sudo` for each session.
 - Packages for easy installation and removal.
 
+**Status:** the background service, `install` and `uninstall` are implemented and tested in CI with simulated controllers. Distribution packages and the 60-minute test with a real controller are still open.
+
 **Exit:** turn the controller on and play, with no terminal. 60-minute stability test passes.
 
 ## M5. Windows version

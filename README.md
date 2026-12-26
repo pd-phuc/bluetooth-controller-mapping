@@ -14,16 +14,22 @@ Early prototype: Linux only, tested only with the **GameSir T1s** in Android mod
 - **Reconnects automatically** when a controller drops, or when it connects but sends no input for 15 seconds (up to 3 times).
 - **Hides the original controllers** while running, so games do not see two pads.
 
-## Usage
+## Install
 
-Requires Rust, BlueZ and a kernel with `uinput`. Pair the controller in the Bluetooth settings first, then:
+Requires Rust, BlueZ, systemd and a kernel with `uinput`. Pair the controller in the Bluetooth settings first, then:
 
 ```bash
 cargo build --release
-sudo ./target/release/anypad
+sudo ./target/release/anypad install
 ```
 
-Turn the controller on. If it was already connected, `anypad` asks you to turn it off first, because its settings only apply to a new connection. Press `Ctrl+C` to quit.
+`anypad` now runs in the background and starts with the computer. Turn a paired controller on to play; it can take a few seconds until it is found. If you are in a hurry, `anypad connect` looks right away.
+
+To play with several controllers at once, install with `--players <n>`. To see what it is doing, use `journalctl -u anypad`. To remove it, use `sudo anypad uninstall`; your controller settings are kept.
+
+### Without installing
+
+`sudo ./target/release/anypad` runs in the terminal until you press `Ctrl+C`. If the controller was already connected, it asks you to turn it off first.
 
 | Option | Meaning |
 |---|---|
@@ -34,7 +40,7 @@ Turn the controller on. If it was already connected, `anypad` asks you to turn i
 
 ## Settings
 
-These commands do not need `sudo`. Stop `anypad` before `map` and `calibrate`; the others take effect the next time the controller connects.
+These commands do not need `sudo` and take effect right away, also while playing.
 
 | Command | Effect |
 |---|---|
@@ -52,7 +58,8 @@ In `auto` mode, `anypad` turns the anti-disconnect mode on for a controller afte
 
 ## Notes
 
-- While the anti-disconnect mode is active (waiting for a controller that needs it, and 35 seconds after it connects), other Bluetooth devices that connect, such as headphones, may get reduced bandwidth. Connect them first.
+- While the anti-disconnect mode is active (while calling a controller that needs it, and 35 seconds after it connects), other Bluetooth devices that connect, such as headphones, may get reduced bandwidth. Connect them first.
+- The background service calls missing controllers every 5 to 15 seconds, and only every 30 seconds while another Bluetooth device is connected, because calling can disturb the radio.
 - With `--players`, `anypad` keeps calling missing controllers, which can disturb the ones in use. Set it to the number you really have.
 - If `anypad` is killed with `kill -9`, turn Bluetooth off and on again to reset its settings, and delete `/run/udev/rules.d/65-anypad.rules` if it is still there.
 - Rumble is not supported yet.
@@ -66,6 +73,8 @@ In `auto` mode, `anypad` turns the anti-disconnect mode on for a controller afte
 | Path | Contents |
 |---|---|
 | `src/run.rs` | Connects controllers and gives each its own virtual pad |
+| `src/service.rs` | Installs and removes the background service |
+| `src/control.rs` | Lets setup commands talk to a running AnyPad |
 | `src/session.rs` | Forwards input from one controller while it is connected |
 | `src/setup.rs` | Guided mapping and calibration |
 | `src/profile.rs` | Per-controller settings |
@@ -76,5 +85,6 @@ In `auto` mode, `anypad` turns the anti-disconnect mode on for a controller afte
 | `src/hci.rs` | Changes and restores Bluetooth settings |
 | `src/hide.rs` | Hides the original controllers with a temporary udev rule |
 | `src/latency.rs` | Measures added latency |
+| `tests/integration/` | Plays through the installed service with simulated controllers, for CI |
 | `tools/` | Diagnostic scripts for investigating controllers |
 | `docs/` | Product description, plan and tested controllers |

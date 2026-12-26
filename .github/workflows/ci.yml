@@ -26,3 +26,12 @@ jobs:
           }
           sudo env "PATH=$PATH" "HOME=$HOME" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
             timeout 60 cargo test --locked simulated_controller -- --ignored --nocapture
+      - name: Play through the installed service with simulated Bluetooth controllers
+        timeout-minutes: 6
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq python3-dbus python3-evdev python3-gi
+          sudo modprobe uhid || {
+            sudo apt-get install -yq "linux-modules-extra-$(uname -r)"
+            sudo modprobe uhid
+          }
+          timeout 240 tests/integration/service.py target/release/anypad

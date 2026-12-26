@@ -1,6 +1,8 @@
 //! Per-controller settings: layout, virtual pad type, calibration and connection quirks.
 
-use std::{collections::BTreeMap, ffi::CStr, fmt, fs, io, path::PathBuf, str::FromStr};
+use std::{
+    collections::BTreeMap, ffi::CStr, fmt, fs, io, path::PathBuf, str::FromStr, sync::OnceLock,
+};
 
 use anyhow::{Context, Result, anyhow, bail};
 use evdev::{AbsoluteAxisCode, KeyCode};
@@ -277,9 +279,9 @@ fn path(address: &str) -> Result<PathBuf> {
     Ok(config_dir()?.join("anypad/controllers").join(file))
 }
 
-/// The user's own directory, also when started through sudo.
+/// The directory of the user AnyPad works for, also when it runs as root.
 pub fn config_dir() -> Result<PathBuf> {
-    if let Some((uid, _)) = sudo_user() {
+    if let Some((uid, _)) = owner() {
         let entry = unsafe { libc::getpwuid(uid) };
         if entry.is_null() {
             bail!("could not find the home directory of user {uid}");
@@ -292,6 +294,25 @@ pub fn config_dir() -> Result<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| Some(PathBuf::from(set("HOME")?).join(".config")))
         .context("HOME is not set")
+}
+
+static OWNER: OnceLock<(u32, u32)> = OnceLock::new();
+
+/// Use the settings of this user, for running as a service.
+pub fn set_owner(name: &str) -> Result<()> {
+    let c_name = std::ffi::CString::new(name)?;
+    let entry = unsafe { libc::getpwnam(c_name.as_ptr()) };
+    if entry.is_null() {
+        bail!("no user called {name:?}");
+    }
+    let ids = unsafe { ((*entry).pw_uid, (*entry).pw_gid) };
+    let _ = OWNER.set(ids);
+    Ok(())
+}
+
+/// The user a root process works for: the one given with --user, or the one that called sudo.
+pub fn owner() -> Option<(u32, u32)> {
+    OWNER.get().copied().or_else(sudo_user)
 }
 
 /// User and group that called sudo, if any.
