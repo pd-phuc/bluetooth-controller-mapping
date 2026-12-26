@@ -1,0 +1,12 @@
+[package]
+name = "anypad"
+version = "0.1.0"
+edition = "2024"
+description = "Use phone-only Bluetooth controllers on Linux as an Xbox pad"
+
+[dependencies]
+anyhow = "1.0.105"
+evdev = "0.13.2"
+libc = "0.2.192"
+serde = "1"
+zbus = { version = "6.9.0", default-features = false, features = ["default-rt"] }
