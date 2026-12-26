@@ -380,7 +380,18 @@ def scenario(program, bluez, first, second):
     expect("no udev rule left", not os.path.exists("/run/udev/rules.d/65-anypad.rules"))
     expect("program removed", not os.path.exists("/usr/local/bin/anypad"))
     expect("settings kept", os.path.exists(settings))
-    wait("original visible again", lambda: any(mode(n) for n in original_nodes(first)))
+    try:
+        wait("original visible again", lambda: any(mode(n) for n in original_nodes(first)), 5)
+    except AssertionError:
+        show = lambda: subprocess.run(["ls", "-l", *original_nodes(first)])
+        show()
+        for action in ["change", "add"]:
+            subprocess.run(["udevadm", "trigger", "--settle", f"--action={action}", *original_nodes(first)])
+            print("after", action, flush=True)
+            show()
+        for node in original_nodes(first):
+            subprocess.run(["udevadm", "test", node])
+        raise
     print("ALL GOOD", flush=True)
 
 
