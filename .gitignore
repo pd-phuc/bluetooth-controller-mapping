@@ -1,0 +1,3 @@
+/target
+# Packet captures contain Bluetooth pairing keys
+*.btsnoop
