@@ -9,15 +9,33 @@ use std::{
 
 use anyhow::{Context, Result};
 use evdev::{
-    AbsInfo, AttributeSet, BusType, Device, InputEvent, InputId, KeyCode, UinputAbsSetup,
-    uinput::VirtualDevice,
+    AbsInfo, AbsoluteAxisCode as Abs, AttributeSet, BusType, Device, EventType, InputEvent,
+    InputId, KeyCode, UinputAbsSetup, uinput::VirtualDevice,
 };
 
-use crate::mapping::{self, BUTTONS, HATS, Ranges, STICKS, TRIGGERS};
+use crate::{
+    layout::{Layout, STICKS, TRIGGERS},
+    mapping::{self, Capabilities},
+    profile::PadType,
+};
+
+/// Where input comes from: a real controller, or a simulated one in tests.
+pub trait Input {
+    /// Waits for input; an empty list means timeout. An error means the controller is gone.
+    fn read(&mut self, timeout: Duration) -> io::Result<Vec<InputEvent>>;
+    /// Pressed keys and the current position of every axis. Only meaningful once the controller
+    /// has sent something.
+    fn state(&self) -> io::Result<Vec<InputEvent>>;
+}
+
+/// Where translated input goes.
+pub trait Output {
+    fn send(&mut self, events: &[InputEvent]) -> io::Result<()>;
+}
 
 pub struct PhysicalPad {
     device: Device,
-    pub ranges: Ranges,
+    pub capabilities: Capabilities,
 }
 
 impl PhysicalPad {
@@ -38,22 +56,38 @@ impl PhysicalPad {
             let Ok(device) = Device::open(&node) else {
                 continue;
             };
-            // The T1s also creates mouse and media key nodes.
-            if !device
-                .supported_keys()
-                .is_some_and(|k| k.contains(KeyCode::BTN_SOUTH))
-            {
-                continue;
+            if let Some(pad) = Self::from_device(device)? {
+                return Ok(Some(pad));
             }
-            let ranges = device.get_absinfo()?.collect();
-            grab(&device).context("another program has grabbed the controller")?;
-            return Ok(Some(Self { device, ranges }));
         }
         Ok(None)
     }
 
-    /// Waits for input; an empty list means timeout. An error means the controller is gone.
-    pub fn read(&mut self, timeout: Duration) -> io::Result<Vec<InputEvent>> {
+    /// `None` if the device is not a gamepad: controllers may also create keyboard, mouse and
+    /// media key nodes.
+    fn from_device(device: Device) -> Result<Option<Self>> {
+        let is_pad = |k: KeyCode| k == KeyCode::BTN_SOUTH || k == KeyCode::BTN_TRIGGER;
+        let keys = device.supported_keys();
+        if !keys.is_some_and(|keys| keys.iter().any(is_pad)) {
+            return Ok(None);
+        }
+        let capabilities = Capabilities {
+            keys: keys.into_iter().flatten().map(|k| k.code()).collect(),
+            axes: device
+                .get_absinfo()?
+                .map(|(axis, info)| (axis.0, (info.minimum(), info.maximum())))
+                .collect(),
+        };
+        grab(&device).context("another program has grabbed the controller")?;
+        Ok(Some(Self {
+            device,
+            capabilities,
+        }))
+    }
+}
+
+impl Input for PhysicalPad {
+    fn read(&mut self, timeout: Duration) -> io::Result<Vec<InputEvent>> {
         let mut poll = libc::pollfd {
             fd: self.device.as_raw_fd(),
             events: libc::POLLIN,
@@ -72,6 +106,22 @@ impl PhysicalPad {
             _ => Ok(self.device.fetch_events()?.collect()),
         }
     }
+
+    fn state(&self) -> io::Result<Vec<InputEvent>> {
+        let keys = self.device.get_key_state()?;
+        let keys = keys
+            .iter()
+            .map(|k| InputEvent::new(EventType::KEY.0, k.code(), 1));
+        let values = self.device.get_abs_state()?;
+        let axes = self.capabilities.axes.keys().map(|axis| {
+            InputEvent::new(
+                EventType::ABSOLUTE.0,
+                *axis,
+                values[usize::from(*axis)].value,
+            )
+        });
+        Ok(keys.chain(axes).collect())
+    }
 }
 
 /// Grabs the controller; the kernel releases it when the file closes. `Device::grab` is avoided
@@ -84,38 +134,157 @@ fn grab(device: &Device) -> io::Result<()> {
     }
 }
 
-pub struct XboxPad(VirtualDevice);
+pub struct VirtualPad {
+    device: VirtualDevice,
+    pub pad_type: PadType,
+}
 
-impl XboxPad {
-    pub fn create() -> Result<Self> {
-        let keys: AttributeSet<KeyCode> = BUTTONS.iter().copied().collect();
-        // Xbox 360 name and IDs, so games and browsers apply their built-in layout.
+impl VirtualPad {
+    pub fn create(pad_type: PadType) -> Result<Self> {
+        let layout: &Layout = pad_type.layout();
+        let keys: AttributeSet<KeyCode> = layout
+            .buttons
+            .iter()
+            .map(|(_, key)| *key)
+            .chain(layout.unused.iter().copied())
+            .collect();
+        // Name and IDs of the real controller, so games apply their built-in layout.
+        let id = InputId::new(
+            BusType::BUS_USB,
+            layout.vendor,
+            layout.product,
+            layout.version,
+        );
         let mut builder = VirtualDevice::builder()
             .context("could not open /dev/uinput")?
-            .name("Microsoft X-Box 360 pad")
-            .input_id(InputId::new(BusType::BUS_USB, 0x045e, 0x028e, 0x0110))
+            .name(layout.name)
+            .input_id(id)
             .with_keys(&keys)?;
-        let axes = STICKS
-            .map(|a| (a, AbsInfo::new(0, -32768, 32767, 16, 128, 0)))
-            .into_iter()
-            .chain(TRIGGERS.map(|a| (a, AbsInfo::new(0, 0, 255, 0, 0, 0))))
-            .chain(HATS.map(|a| (a, AbsInfo::new(0, -1, 1, 0, 0, 0))));
+        let (min, max) = layout.stick_range;
+        // Noise filter and dead zone hints, scaled to the range like the kernel drivers do.
+        let (fuzz, flat) = if max > 255 { (16, 128) } else { (0, 0) };
+        let mut axes: Vec<_> = STICKS
+            .iter()
+            .map(|(_, a)| (*a, AbsInfo::new(layout.stick(0.0), min, max, fuzz, flat, 0)))
+            .collect();
+        if layout.analog_triggers {
+            axes.extend(TRIGGERS.map(|(_, a)| (a, AbsInfo::new(0, 0, 255, 0, 0, 0))));
+        }
+        axes.extend([Abs::ABS_HAT0X, Abs::ABS_HAT0Y].map(|a| (a, AbsInfo::new(0, -1, 1, 0, 0, 0))));
         for (axis, info) in axes {
             builder = builder.with_absolute_axis(&UinputAbsSetup::new(axis, info))?;
         }
-        Ok(Self(
-            builder
-                .build()
-                .context("could not create the virtual pad")?,
-        ))
+        let device = builder
+            .build()
+            .context("could not create the virtual pad")?;
+        Ok(Self { device, pad_type })
+    }
+}
+
+impl Output for VirtualPad {
+    fn send(&mut self, events: &[InputEvent]) -> io::Result<()> {
+        self.device.emit(events)
+    }
+}
+
+/// Releases everything, so a character does not keep running when the controller drops.
+pub fn release_all(output: &mut impl Output, pad_type: PadType) -> io::Result<()> {
+    output.send(&mapping::neutral(pad_type.layout()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::atomic::AtomicBool, thread};
+
+    use super::*;
+    use crate::{
+        latency::Latency,
+        mapping::{Translator, tests::android_pad},
+        profile::Profile,
+        session::{End, Session},
+    };
+
+    /// Opens the Linux device behind a virtual one, once udev has created it.
+    fn open(device: &mut VirtualDevice) -> Device {
+        let path = device.enumerate_dev_nodes_blocking().unwrap().next();
+        let path = path.unwrap().unwrap();
+        for _ in 0..50 {
+            if let Ok(device) = Device::open(&path) {
+                return device;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("could not open {}", path.display());
     }
 
-    pub fn send(&mut self, events: &[InputEvent]) -> io::Result<()> {
-        self.0.emit(events)
-    }
+    /// Runs a simulated controller through real Linux input devices, for every pad type.
+    #[test]
+    #[ignore = "needs access to /dev/uinput"]
+    fn simulated_controller_reaches_the_virtual_pad() {
+        for pad_type in [PadType::Xbox, PadType::PlayStation, PadType::Switch] {
+            let model = android_pad();
+            let keys: AttributeSet<KeyCode> = model.keys.iter().map(|k| KeyCode::new(*k)).collect();
+            let mut builder = VirtualDevice::builder()
+                .unwrap()
+                .name("AnyPad simulated controller")
+                .with_keys(&keys)
+                .unwrap();
+            for (axis, (min, max)) in &model.axes {
+                let rest = if *max == 255 && *axis < Abs::ABS_GAS.0 {
+                    128
+                } else {
+                    0
+                };
+                let info = AbsInfo::new(rest, *min, *max, 0, 0, 0);
+                builder = builder
+                    .with_absolute_axis(&UinputAbsSetup::new(Abs(*axis), info))
+                    .unwrap();
+            }
+            let mut controller = builder.build().unwrap();
+            let mut physical = PhysicalPad::from_device(open(&mut controller))
+                .unwrap()
+                .expect("recognized as a gamepad");
 
-    /// Releases everything, so a character does not keep running when the controller drops.
-    pub fn release_all(&mut self) -> io::Result<()> {
-        self.send(&mapping::neutral())
+            let mut pad = VirtualPad::create(pad_type).unwrap();
+            let mut game = open(&mut pad.device);
+            let layout = pad_type.layout();
+            assert_eq!(game.name(), Some(layout.name));
+            assert_eq!(game.input_id().product(), layout.product);
+
+            let profile = Profile {
+                pad: pad_type,
+                ..Default::default()
+            };
+            let mut translator = Translator::new(&profile, &physical.capabilities);
+            let session = thread::spawn(move || {
+                let session = Session {
+                    name: "simulated",
+                    stop: &AtomicBool::new(false),
+                    silence_limit: None,
+                };
+                let mut latency = Latency::default();
+                let end = session.forward(&mut physical, &mut pad, &mut translator, &mut latency);
+                release_all(&mut pad, pad_type).unwrap();
+                (end.unwrap(), pad)
+            });
+            let press = InputEvent::new(EventType::KEY.0, KeyCode::BTN_SOUTH.code(), 1);
+            let push = InputEvent::new(EventType::ABSOLUTE.0, Abs::ABS_X.0, 255);
+            controller.emit(&[press, push]).unwrap();
+
+            let mut seen = Vec::new();
+            while !seen.contains(&(EventType::ABSOLUTE.0, Abs::ABS_X.0, layout.stick_range.1)) {
+                let events = game.fetch_events().unwrap();
+                seen.extend(events.map(|e| (e.event_type().0, e.code(), e.value())));
+            }
+            assert!(seen.contains(&(EventType::KEY.0, KeyCode::BTN_SOUTH.code(), 1)));
+
+            // Removing the controller must end the session and release everything.
+            drop(controller);
+            let (end, _pad) = session.join().unwrap();
+            assert_eq!(end, End::Lost);
+            assert!(game.get_key_state().unwrap().iter().next().is_none());
+            let x = game.get_abs_state().unwrap()[usize::from(Abs::ABS_X.0)].value;
+            assert_eq!(x, layout.stick(0.0));
+        }
     }
 }

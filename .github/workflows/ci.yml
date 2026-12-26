@@ -17,3 +17,12 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo build --locked --release
+      - name: Test with simulated controllers on real input devices
+        timeout-minutes: 5
+        run: |
+          sudo modprobe uinput || {
+            sudo apt-get update && sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo modprobe uinput
+          }
+          sudo env "PATH=$PATH" "HOME=$HOME" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
+            timeout 60 cargo test --locked simulated_controller -- --ignored --nocapture
