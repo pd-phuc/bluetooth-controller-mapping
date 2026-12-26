@@ -46,7 +46,8 @@ impl HiddenPad {
         if nodes.is_empty() {
             return Ok(());
         }
-        let mut args: Vec<OsString> = ["trigger", "--settle", "--action=change"]
+        // udev only goes back to the default permissions for "add", not for "change".
+        let mut args: Vec<OsString> = ["trigger", "--settle", "--action=add"]
             .map(Into::into)
             .into();
         args.extend(nodes);
