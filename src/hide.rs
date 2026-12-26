@@ -13,19 +13,19 @@ const RULES_DIR: &str = "/run/udev/rules.d";
 const RULE_FILE: &str = "/run/udev/rules.d/65-anypad.rules";
 
 pub struct HiddenPad {
-    address: String,
+    addresses: Vec<String>,
 }
 
 impl HiddenPad {
-    /// Call while the controller is disconnected. If it is hidden while connected, programs that
+    /// Call while the controllers are disconnected. If one is hidden while connected, programs that
     /// already saw it ignore the removal event and keep a ghost controller.
-    pub fn enable(address: &str) -> Result<Self> {
+    pub fn enable(addresses: &[&str]) -> Result<Self> {
         fs::create_dir_all(RULES_DIR)?;
         // Create the guard first so a failure halfway still gets cleaned up.
         let guard = Self {
-            address: address.to_owned(),
+            addresses: addresses.iter().map(|a| a.to_string()).collect(),
         };
-        fs::write(RULE_FILE, rule(address)).context("could not write the udev rule")?;
+        fs::write(RULE_FILE, rule(addresses)).context("could not write the udev rule")?;
         reload()?;
         Ok(guard)
     }
@@ -33,7 +33,11 @@ impl HiddenPad {
     fn disable(&self) -> Result<()> {
         fs::remove_file(RULE_FILE)?;
         reload()?;
-        let nodes = connected_nodes(&self.address);
+        let nodes: Vec<_> = self
+            .addresses
+            .iter()
+            .flat_map(|a| connected_nodes(a))
+            .collect();
         if nodes.is_empty() {
             return Ok(());
         }
@@ -55,12 +59,12 @@ impl Drop for HiddenPad {
     }
 }
 
-fn rule(address: &str) -> String {
+fn rule(addresses: &[&str]) -> String {
     format!(
         "# Created by anypad, removed on exit\n\
          SUBSYSTEM==\"input\", ENV{{ID_INPUT_JOYSTICK}}==\"1\", ATTRS{{uniq}}==\"{}\", \
          ENV{{ID_INPUT_JOYSTICK}}=\"\", MODE:=\"0000\"\n",
-        address.to_lowercase()
+        addresses.join("|").to_lowercase()
     )
 }
 
@@ -104,10 +108,11 @@ mod tests {
     #[test]
     fn udev_accepts_the_rule() {
         let file = std::env::temp_dir().join(format!("anypad-{}.rules", std::process::id()));
-        fs::write(&file, rule("AA:BB:CC:DD:EE:FF")).unwrap();
+        let rule = rule(&["AA:BB:CC:DD:EE:FF", "11:22:33:44:55:66"]);
+        fs::write(&file, &rule).unwrap();
         let result = udevadm(&["verify".into(), "--no-style".into(), file.clone().into()]);
         fs::remove_file(&file).unwrap();
         result.unwrap();
-        assert!(rule("AA:BB:CC:DD:EE:FF").contains("aa:bb:cc:dd:ee:ff"));
+        assert!(rule.contains("\"aa:bb:cc:dd:ee:ff|11:22:33:44:55:66\""));
     }
 }

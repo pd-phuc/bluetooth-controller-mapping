@@ -6,6 +6,11 @@ use anyhow::{Context, Result, anyhow, bail};
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, block_on, message::Message};
 
 const DEVICE: &str = "org.bluez.Device1";
+/// Bluetooth Classic HID and HID over GATT (Low Energy).
+const HID_SERVICES: [&str; 2] = [
+    "00001124-0000-1000-8000-00805f9b34fb",
+    "00001812-0000-1000-8000-00805f9b34fb",
+];
 
 type Objects = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedVariant>>>;
 
@@ -18,8 +23,11 @@ pub struct Controller {
 }
 
 impl Controller {
-    /// Looks up by MAC address, or by a name containing "gamesir" when none is given.
-    pub fn find(mac: Option<&str>) -> Result<Self> {
+    /// All paired input devices, or only the one with the given MAC address.
+    ///
+    /// Phone controllers may claim to be a keyboard, so Bluetooth alone cannot tell which of these
+    /// are controllers. `PhysicalPad::open` decides that once a device is connected.
+    pub fn candidates(mac: Option<&str>) -> Result<Vec<Self>> {
         let bus = block_on(Connection::system()).context("could not connect to D-Bus")?;
         let objects: Objects = call(
             &bus,
@@ -51,7 +59,10 @@ impl Controller {
             let (name, address) = (text("Alias"), text("Address"));
             let wanted = match mac {
                 Some(mac) => address.eq_ignore_ascii_case(mac),
-                None => name.to_lowercase().contains("gamesir"),
+                None => props
+                    .get("UUIDs")
+                    .and_then(|v| Vec::<String>::try_from(v.clone()).ok())
+                    .is_some_and(|uuids| uuids.iter().any(|u| HID_SERVICES.contains(&u.as_str()))),
             };
             if paired && wanted {
                 let adapter = adapter_index(path.as_str())
@@ -65,22 +76,10 @@ impl Controller {
                 });
             }
         }
-        match found.len() {
-            1 => Ok(found.remove(0)),
-            0 => {
-                bail!("no paired controller found; pair it in the Bluetooth settings first")
-            }
-            _ => {
-                let list: Vec<_> = found
-                    .iter()
-                    .map(|c| format!("  {} {}", c.address, c.name))
-                    .collect();
-                bail!(
-                    "several controllers found, select one with --mac:\n{}",
-                    list.join("\n")
-                )
-            }
+        if found.is_empty() {
+            bail!("no paired controller found; pair it in the Bluetooth settings first");
         }
+        Ok(found)
     }
 
     pub fn connected(&self) -> bool {
@@ -142,11 +141,12 @@ mod tests {
         assert_eq!(adapter_index("/org/other"), None);
     }
 
-    /// Read-only. Run with `cargo test -- --ignored` with a GameSir controller paired.
+    /// Read-only. Run with `cargo test -- --ignored` with a controller paired.
     #[test]
     #[ignore = "needs a real controller"]
     fn finds_real_controller() {
-        let c = Controller::find(None).unwrap();
-        println!("{} hci{} connected={}", c.name, c.adapter, c.connected());
+        for c in Controller::candidates(None).unwrap() {
+            println!("{} hci{} connected={}", c.name, c.adapter, c.connected());
+        }
     }
 }

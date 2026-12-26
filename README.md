@@ -20,15 +20,16 @@ cargo build --release
 sudo ./target/release/anypad
 ```
 
-Turn the controller on with `A + Home`. If it is already connected, `anypad` reconnects it to apply its settings. Press `Ctrl+C` to quit; the measured latency is printed on exit.
+Turn the controller on with `A + Home`. If it was already connected, `anypad` asks you to turn it off first, because its settings only apply to a new connection. Press `Ctrl+C` to quit; the measured latency is printed on exit.
 
 | Option | Meaning |
 |---|---|
-| `--mac <address>` | Select a controller when several are paired |
+| `--mac <address>` | Only use this controller. By default any paired controller works |
 | `--no-hide` | Do not hide the original controller |
 
 ## Notes
 
+- With several paired controllers, the first one that connects is used. One controller at a time for now.
 - While `anypad` waits for the controller, and for 35 seconds after it connects, other Bluetooth devices that connect (such as headphones) may get reduced bandwidth. Connect them first.
 - If `anypad` is killed with `kill -9`, turn Bluetooth off and on again to reset its settings, and delete `/run/udev/rules.d/65-anypad.rules` if it is still there.
 

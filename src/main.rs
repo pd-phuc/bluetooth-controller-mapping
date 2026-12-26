@@ -25,7 +25,7 @@ anypad: use a phone-only Bluetooth controller as an Xbox pad
 
 Usage: sudo anypad [options]
 
-  --mac <address>   Select a controller when several are paired
+  --mac <address>   Only use this controller (default: any paired one)
   --no-hide         Do not hide the original controller from games
   -h, --help        Show this help";
 
@@ -84,43 +84,49 @@ fn main() -> Result<()> {
         unsafe { libc::signal(signal, handler) };
     }
 
-    let controller = Controller::find(options.mac.as_deref())?;
-    if controller.connected() {
-        println!(
-            "Reconnecting {} to apply the anti-disconnect settings...",
-            controller.name
-        );
-        controller.disconnect()?;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !hide::connected_nodes(&controller.address).is_empty() && Instant::now() < deadline {
-            thread::sleep(TICK);
+    let controllers = Controller::candidates(options.mac.as_deref())?;
+    for controller in &controllers {
+        let in_use = controller.connected() && PhysicalPad::open(&controller.address)?.is_some();
+        if in_use && !wait_for_power_off(controller) {
+            println!("Stopped.");
+            return Ok(());
         }
     }
-    // Hide the original before creating the virtual pad, so the virtual one is all games see.
+    // Hide the originals before creating the virtual pad, so the virtual one is all games see.
+    let addresses: Vec<_> = controllers.iter().map(|c| c.address.as_str()).collect();
     let _hidden = options
         .hide
-        .then(|| HiddenPad::enable(&controller.address))
+        .then(|| HiddenPad::enable(&addresses))
         .transpose()?;
     let mut xbox = XboxPad::create()?;
-    println!(
-        "Virtual Xbox pad created for {}. Press Ctrl+C to quit.",
-        controller.name
-    );
+    println!("Virtual Xbox pad created. Press Ctrl+C to quit.");
 
+    let mut adapters: Vec<_> = controllers.iter().map(|c| c.adapter).collect();
+    adapters.sort_unstable();
+    adapters.dedup();
+    let mut last_used = 0;
     let mut silent_retries = 0;
     while !stopping() {
-        let compat = Some(CompatMode::enable(controller.adapter)?);
-        println!("Waiting for {}, turn the controller on...", controller.name);
-        if !wait_for_connection(&controller) {
+        let compat = adapters
+            .iter()
+            .map(|id| CompatMode::enable(*id))
+            .collect::<Result<Vec<_>>>()?;
+        println!("Waiting for a controller, turn it on...");
+        let Some((index, mut physical)) = wait_for_controller(&controllers, last_used)? else {
             break;
-        }
-        let Some(mut physical) = wait_for_pad(&controller)? else {
-            continue;
         };
-        println!("Connected. Press any button to check.");
+        if index != last_used {
+            silent_retries = 0;
+        }
+        last_used = index;
+        let controller = &controllers[index];
+        println!(
+            "Connected to {}. Press any button to check.",
+            controller.name
+        );
 
         let check_silence = silent_retries < MAX_SILENT_RETRIES;
-        let end = forward(&mut physical, &mut xbox, compat, check_silence);
+        let end = forward(&mut physical, &mut xbox, Some(compat), check_silence);
         drop(physical);
         xbox.release_all()?;
         match end? {
@@ -145,20 +151,50 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// Calls the controller while also accepting a connection it starts itself. `false` if the user quits.
-fn wait_for_connection(controller: &Controller) -> bool {
+/// The settings only apply to a new connection. Disconnecting from this side is unreliable: the
+/// controller stays powered and may then ignore calls, so the user has to restart it.
+/// `false` if the user quits.
+fn wait_for_power_off(controller: &Controller) -> bool {
+    println!(
+        "{} is already connected. Turn it off to continue.",
+        controller.name
+    );
+    // Its input nodes must be gone too, or programs keep a ghost controller after hiding.
+    while controller.connected() || !hide::connected_nodes(&controller.address).is_empty() {
+        if stopping() {
+            return false;
+        }
+        thread::sleep(TICK);
+    }
+    true
+}
+
+/// Waits until one of the devices is connected and turns out to be a controller. Calls them in
+/// turn, starting with `first`, while also accepting connections they start themselves.
+/// `None` if the user quits.
+fn wait_for_controller(
+    controllers: &[Controller],
+    first: usize,
+) -> Result<Option<(usize, PhysicalPad)>> {
     let mut attempt: Option<thread::JoinHandle<()>> = None;
     let mut next_attempt = Instant::now();
-    let mut last_error = String::new();
+    let mut next_index = first;
+    let mut hinted = false;
     let (errors_tx, errors_rx) = std::sync::mpsc::channel();
     while !stopping() {
-        if controller.connected() {
-            return true;
+        let mut offline = Vec::new();
+        for (index, controller) in controllers.iter().enumerate() {
+            if !controller.connected() {
+                offline.push(index);
+            } else if let Some(pad) = PhysicalPad::open(&controller.address)? {
+                return Ok(Some((index, pad)));
+            }
         }
         for error in errors_rx.try_iter() {
-            if error != last_error {
-                println!("  could not connect yet: {error}");
-                last_error = error;
+            if !hinted {
+                println!("  No answer yet ({error}). Still trying.");
+                println!("  If the controller is already on, turn it off and on again.");
+                hinted = true;
             }
         }
         if attempt.as_ref().is_some_and(|a| a.is_finished()) {
@@ -166,24 +202,20 @@ fn wait_for_connection(controller: &Controller) -> bool {
             next_attempt = Instant::now() + Duration::from_secs(2);
         }
         if attempt.is_none() && Instant::now() >= next_attempt {
-            // Connect can block for several seconds; a separate thread keeps Ctrl+C responsive.
-            let (connect, errors) = (controller.connector(), errors_tx.clone());
-            attempt = Some(thread::spawn(move || {
-                if let Err(e) = connect() {
-                    let _ = errors.send(e.to_string());
-                }
-            }));
-        }
-        thread::sleep(TICK);
-    }
-    false
-}
-
-/// Waits for the kernel to create the input device after Bluetooth connects.
-fn wait_for_pad(controller: &Controller) -> Result<Option<PhysicalPad>> {
-    while !stopping() && controller.connected() {
-        if let Some(pad) = PhysicalPad::open(&controller.address)? {
-            return Ok(Some(pad));
+            let target = offline
+                .iter()
+                .find(|i| **i >= next_index)
+                .or(offline.first());
+            if let Some(&index) = target {
+                next_index = index + 1;
+                // Connect can block for several seconds; a separate thread keeps Ctrl+C responsive.
+                let (connect, errors) = (controllers[index].connector(), errors_tx.clone());
+                attempt = Some(thread::spawn(move || {
+                    if let Err(e) = connect() {
+                        let _ = errors.send(e.to_string());
+                    }
+                }));
+            }
         }
         thread::sleep(TICK);
     }
@@ -199,7 +231,7 @@ enum End {
 fn forward(
     physical: &mut PhysicalPad,
     xbox: &mut XboxPad,
-    mut compat: Option<CompatMode>,
+    mut compat: Option<Vec<CompatMode>>,
     check_silence: bool,
 ) -> Result<End> {
     let started = Instant::now();
