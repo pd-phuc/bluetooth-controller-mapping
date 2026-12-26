@@ -69,7 +69,7 @@ Scope depends on the M3 decision. Reuses the profiles and mapping from M2.
 
 ## M6. First release
 
-- User guide, list of tested controllers, troubleshooting.
+- User guide, list of tested controllers, troubleshooting. (Written, see [GUIDE.md](GUIDE.md).)
 - Version 1.0 for the supported systems.
 
 ## How we work

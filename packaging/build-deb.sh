@@ -17,6 +17,8 @@ chmod 755 "$root"
 
 install -Dm755 -s "target/$target/release/anypad" "$root/usr/bin/anypad"
 install -Dm644 README.md "$root/usr/share/doc/anypad/README.md"
+install -Dm644 docs/GUIDE.md "$root/usr/share/doc/anypad/GUIDE.md"
+install -Dm644 LICENSE "$root/usr/share/doc/anypad/copyright"
 install -Dm755 -t "$root/DEBIAN" packaging/deb/postinst packaging/deb/prerm
 cat > "$root/DEBIAN/control" <<CONTROL
 Package: anypad
