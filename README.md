@@ -2,7 +2,9 @@
 
 AnyPad makes phone-oriented Bluetooth controllers work on a computer as a standard Xbox, PlayStation or Switch controller.
 
-Early prototype: Linux only, tested only with the **GameSir T1s** in Android mode (`A + Home`). See the [product description](docs/PRODUCT.md), the [plan](docs/PLAN.md) and the [tested controllers](docs/COMPATIBILITY.md).
+Works on Linux. Windows is [being researched](docs/WINDOWS.md). So far the only real controller tried is the **GameSir T1s**, and the current version has only been tested with simulated ones; see the [tested controllers](docs/COMPATIBILITY.md).
+
+[User guide and troubleshooting](docs/GUIDE.md) · [Product description](docs/PRODUCT.md) · [Plan](docs/PLAN.md)
 
 ## What it does
 
@@ -101,3 +103,7 @@ In `auto` mode, `anypad` turns the anti-disconnect mode on for a controller afte
 | `tests/integration/` | Plays through the installed service with simulated controllers, for CI |
 | `tools/` | Diagnostic scripts for investigating controllers |
 | `docs/` | Product description, plan and tested controllers |
+
+## License
+
+[MIT](LICENSE)

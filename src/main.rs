@@ -140,6 +140,8 @@ fn main() -> Result<()> {
 }
 
 fn list(mac: Option<&str>) -> Result<()> {
+    // End quietly when the output is cut off, e.g. by `anypad list | head -1`.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     for controller in Controller::paired(mac)? {
         let state = if controller.connected() {
             "connected"
