@@ -12,10 +12,12 @@ use anyhow::{Context, Result, bail};
 
 use crate::profile::{config_dir, sudo_user};
 
+/// Where `install` puts the program, unless it came from a package.
 const PROGRAM: &str = "/usr/local/bin/anypad";
+const PACKAGED: &str = "/usr/bin/anypad";
 const UNIT: &str = "/etc/systemd/system/anypad.service";
 
-fn unit(user: &str, settings: &str, players: usize) -> String {
+fn unit(program: &str, user: &str, settings: &str, players: usize) -> String {
     format!(
         "# Created by `anypad install`, removed by `anypad uninstall`.
 [Unit]
@@ -23,7 +25,7 @@ Description=AnyPad, use phone-oriented Bluetooth controllers as a standard pad
 After=bluetooth.service
 
 [Service]
-ExecStart={PROGRAM} service --user {user} --players {players}
+ExecStart={program} service --user {user} --players {players}
 Restart=on-failure
 RestartSec=5
 RuntimeDirectory=anypad
@@ -74,14 +76,20 @@ pub fn install(players: usize) -> Result<()> {
     }
 
     let source = std::env::current_exe()?;
-    if source != Path::new(PROGRAM) {
+    let program = if source == Path::new(PACKAGED) {
+        PACKAGED
+    } else {
+        PROGRAM
+    };
+    if source != Path::new(program) {
         // Rename, because a running program cannot be overwritten.
         let temporary = format!("{PROGRAM}.new");
         fs::copy(&source, &temporary).context("could not install the program")?;
         fs::set_permissions(&temporary, fs::Permissions::from_mode(0o755))?;
         fs::rename(&temporary, PROGRAM)?;
     }
-    fs::write(UNIT, unit(user, settings, players)).context("could not write the service file")?;
+    fs::write(UNIT, unit(program, user, settings, players))
+        .context("could not write the service file")?;
     systemctl(&["daemon-reload"])?;
     systemctl(&["enable", "anypad.service"])?;
     systemctl(&["restart", "anypad.service"])?;

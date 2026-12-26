@@ -1,0 +1,14 @@
+#!/bin/sh
+set -e
+
+[ "$1" = configure ] || exit 0
+
+if [ -n "$2" ] && [ -e /etc/systemd/system/anypad.service ]; then
+    # An upgrade: keep the service as it was set up.
+    systemctl try-restart anypad.service || true
+elif [ -n "$SUDO_UID" ] && [ "$SUDO_UID" != 0 ] && [ -d /run/systemd/system ]; then
+    anypad install
+else
+    # Installed without sudo, e.g. from a graphical installer, so the user is not known.
+    echo "To finish, run this from your own account: sudo anypad install"
+fi

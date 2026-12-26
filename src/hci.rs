@@ -12,10 +12,10 @@ use anyhow::{Context, Result};
 const BTPROTO_HCI: libc::c_int = 1;
 
 // _IOR/_IOW('H', nr, int) trong include/net/bluetooth/hci_sock.h
-const HCIGETDEVINFO: libc::c_ulong = 0x8004_48d3;
-const HCISETPTYPE: libc::c_ulong = 0x4004_48e0;
-const HCISETLINKPOL: libc::c_ulong = 0x4004_48e1;
-const HCISETLINKMODE: libc::c_ulong = 0x4004_48e2;
+const HCIGETDEVINFO: libc::Ioctl = 0x8004_48d3_u32 as libc::Ioctl;
+const HCISETPTYPE: libc::Ioctl = 0x4004_48e0;
+const HCISETLINKPOL: libc::Ioctl = 0x4004_48e1;
+const HCISETLINKMODE: libc::Ioctl = 0x4004_48e2;
 
 const LM_CENTRAL: u32 = 0x0001;
 const SCO_PACKETS: u32 = 0x00e0;
